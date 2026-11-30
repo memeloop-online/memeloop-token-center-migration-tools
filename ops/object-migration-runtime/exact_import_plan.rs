@@ -1,8 +1,11 @@
-//! Read-only exact cross-catalog intent. No import, claim, migration or publisher runs here.
+//! Exact cross-catalog planning; reviewed synthetic object preparation is separate and never publishes.
+#[path = "exact_import_prepare.rs"]
+mod object_prepare;
 use super::*;
+pub(super) use object_prepare::run as prepare_objects;
 use sha2::{Digest, Sha256};
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
     system_identifier: String,
@@ -10,7 +13,7 @@ struct Catalog {
     schema_version: i64,
     object_identity_sha256: String,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Exact {
     request_id: Uuid,
@@ -20,7 +23,7 @@ struct Exact {
     leaf: String,
     manifest: memeloop_token_center::archive::CasArchiveObject,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scope {
     format_version: u32,
@@ -760,6 +763,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(financial_count, 0);
+        object_prepare::verify_synthetic_contract(
+            &scope,
+            &pools[0],
+            &pools[1],
+            &archives[0],
+            &archives[1],
+        )
+        .await;
         for pool in &pools {
             pool.close().await;
         }
