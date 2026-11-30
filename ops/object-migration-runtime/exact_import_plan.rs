@@ -420,7 +420,7 @@ async fn verified_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn scope() -> Scope {
+    pub(super) fn scope() -> Scope {
         serde_json::from_value(serde_json::json!({"format_version":1,"source":{"system_identifier":"123","database":"source","schema_version":166,"object_identity_sha256":"a".repeat(64)},"target":{"system_identifier":"123","database":"target","schema_version":166,"object_identity_sha256":"b".repeat(64)},"tenant_id":Uuid::now_v7(),"key_id":Uuid::now_v7(),"principal_id":Uuid::now_v7(),"allowed_source_locators":["synthetic-manifest"],"requests":[{"request_id":Uuid::now_v7(),"created_at":1,"revision":1,"projection_version":2,"leaf":"c".repeat(64),"manifest":{"object_locator":"synthetic-manifest","blake3_digest":"d".repeat(64),"size_bytes":100}}]})).unwrap()
     }
     #[test]
@@ -486,6 +486,7 @@ mod tests {
         ];
         let mut archives = Vec::new();
         let mut object_identities = Vec::new();
+        let mut configs = Vec::new();
         for bucket in &buckets {
             assert!(
                 std::process::Command::new("curl")
@@ -515,6 +516,7 @@ mod tests {
             config.s3_allow_http = true;
             object_identities.push(object_identity(&config).unwrap());
             archives.push(ArchiveStore::from_config(&config).await.unwrap());
+            configs.push(config);
         }
         archives[1]
             .put(
@@ -769,6 +771,8 @@ mod tests {
             &pools[1],
             &archives[0],
             &archives[1],
+            &configs[0],
+            &configs[1],
         )
         .await;
         for pool in &pools {
