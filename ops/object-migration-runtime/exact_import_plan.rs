@@ -450,6 +450,13 @@ mod tests {
     }
     #[tokio::test]
     async fn two_catalogs_two_s3_buckets_plan_is_readonly_and_preserves_incomplete_source() {
+        two_catalog_fixture(false).await;
+    }
+    #[tokio::test]
+    async fn two_catalogs_two_s3_buckets_prepare_only_complete_raw_objects_without_publication() {
+        two_catalog_fixture(true).await;
+    }
+    async fn two_catalog_fixture(prepare_objects: bool) {
         use memeloop_token_center::archive::{
             SemanticInstancePage, SemanticNode, SemanticTurnInstance,
         };
@@ -765,16 +772,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(financial_count, 0);
-        object_prepare::verify_synthetic_contract(
-            &scope,
-            &pools[0],
-            &pools[1],
-            &archives[0],
-            &archives[1],
-            &configs[0],
-            &configs[1],
-        )
-        .await;
+        if prepare_objects {
+            object_prepare::verify_synthetic_contract(
+                &scope,
+                &pools[0],
+                &pools[1],
+                &archives[0],
+                &archives[1],
+                &configs[0],
+                &configs[1],
+            )
+            .await;
+        }
         for pool in &pools {
             pool.close().await;
         }
