@@ -157,6 +157,8 @@ mod spools;
 
 #[path = "conversation-object-modules/exact_recovery.rs"]
 mod exact_recovery;
+#[path = "conversation-object-modules/exact_import_plan.rs"]
+mod exact_import_plan;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Phase {
@@ -181,6 +183,7 @@ enum Phase {
     RawRequestReference,
     CopyRawRequestTarget,
     RecoverExactConversation,
+    PlanExactImport,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -228,6 +231,9 @@ struct Args {
     /// Exact, independently verified source identities; only this request is rebuilt.
     #[arg(long)]
     exact_recovery_plan: Option<PathBuf>,
+    /// Read-only independently scoped cross-catalog import intent; never applies data.
+    #[arg(long)]
+    exact_import_scope: Option<PathBuf>,
     /// Inspect one exact recovery without claiming or running its writer.
     #[arg(long)]
     exact_recovery_inspect: bool,
@@ -1033,6 +1039,10 @@ impl Runner {
 }
 
 async fn run(args: Args) -> Result<()> {
+    if args.phase == Phase::PlanExactImport {
+        return exact_import_plan::run(args.exact_import_scope.as_deref().ok_or("exact import scope required")?, &args.checkpoint).await;
+    }
+    if args.exact_import_scope.is_some() { return Err("exact-import-scope requires plan-exact-import".into()); }
     if args.phase == Phase::RecoverExactConversation {
         let plan = args
             .exact_recovery_plan
@@ -1375,7 +1385,8 @@ async fn run(args: Args) -> Result<()> {
         | Phase::SemanticReferenceReadback
         | Phase::RawRequestReference
         | Phase::CopyRawRequestTarget
-        | Phase::RecoverExactConversation => {
+        | Phase::RecoverExactConversation
+        | Phase::PlanExactImport => {
             unreachable!()
         }
     };
