@@ -18,6 +18,7 @@ struct Exact {
     revision: u64,
     projection_version: u32,
     leaf: String,
+    manifest: memeloop_token_center::archive::CasArchiveObject,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,11 +59,10 @@ async fn catalog(pool: &PgPool, expected: &Catalog) -> Result<serde_json::Value>
         serde_json::json!({"system_identifier":instance,"database":database,"schema_version":version,"object_identity_sha256":expected.object_identity_sha256}),
     )
 }
-async fn original(
+fn authorize_reference(
     scope: &Scope,
-    archive: &ArchiveStore,
     reference: &memeloop_token_center::archive::CasArchiveObject,
-) -> Result<serde_json::Value> {
+) -> Result<()> {
     if !scope
         .allowed_source_locators
         .contains(&reference.object_locator)
@@ -97,6 +97,14 @@ async fn original(
     if key != expected && key != format!("{expected}.mtcz1") {
         return Err("SOURCE_TENANT_OR_CONTENT_IDENTITY_MISMATCH".into());
     }
+    Ok(())
+}
+async fn original(
+    scope: &Scope,
+    archive: &ArchiveStore,
+    reference: &memeloop_token_center::archive::CasArchiveObject,
+) -> Result<serde_json::Value> {
+    authorize_reference(scope, reference)?;
     let mut opened = archive
         .open_stream(&reference.object_locator, None)
         .await
@@ -220,6 +228,15 @@ fn validate_scope(scope: &Scope) -> Result<()> {
                 || r.projection_version == 0
                 || r.leaf.len() != 64
                 || !r.leaf.bytes().all(|b| b.is_ascii_hexdigit())
+                || !scope
+                    .allowed_source_locators
+                    .contains(&r.manifest.object_locator)
+                || r.manifest.blake3_digest.len() != 64
+                || !r
+                    .manifest
+                    .blake3_digest
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
         })
     {
         return Err("invalid exact import ordered scope".into());
@@ -299,6 +316,9 @@ pub(super) async fn run(scope_path: &std::path::Path, output: &std::path::Path) 
     let target_catalog = catalog(&target, &scope.target).await?;
     mapping(&source, &scope).await?;
     mapping(&target, &scope).await?;
+    for exact in &scope.requests {
+        authorize_reference(&scope, &exact.manifest)?;
+    }
     let archive = ArchiveStore::from_config(&config).await?;
     let mut items = Vec::new();
     for exact in &scope.requests {
@@ -310,18 +330,22 @@ pub(super) async fn run(scope_path: &std::path::Path, output: &std::path::Path) 
             .as_str()
             .ok_or("request locator missing")?;
         let sql_response = before["response_locator"].as_str();
-        let authority = archive
-            .semantic_archive_authority(scope.tenant_id, exact.request_id, &exact.leaf)
-            .await?
-            .ok_or("source publication authority missing")?;
+        let expected = memeloop_token_center::archive::SemanticPublication {
+            format_version: 2,
+            tenant_id: scope.tenant_id,
+            request_id: exact.request_id,
+            projection_version: exact.projection_version,
+            revision: exact.revision,
+            manifest: exact.manifest.clone(),
+        };
+        let (authority, manifest) = archive
+            .semantic_archive_authority_at_publication(&expected, &exact.leaf)
+            .await?;
         if authority.publication.revision != exact.revision
             || authority.publication.projection_version != exact.projection_version
         {
             return Err("source publication revision changed".into());
         }
-        let manifest = archive
-            .get_semantic_manifest_streamed(scope.tenant_id, &authority.publication.manifest)
-            .await?;
         let raw = manifest
             .raw_sources
             .as_ref()
@@ -344,10 +368,9 @@ pub(super) async fn run(scope_path: &std::path::Path, output: &std::path::Path) 
             return Err("SOURCE_SQL_PROVENANCE_CONFLICT_CLASSIFIER_REQUIRED".into());
         }
         let after = source_metadata(&source, &scope, exact).await?;
-        let fresh_authority = archive
-            .semantic_archive_authority(scope.tenant_id, exact.request_id, &exact.leaf)
-            .await?
-            .ok_or("source publication disappeared")?;
+        let (fresh_authority, _) = archive
+            .semantic_archive_authority_at_publication(&expected, &exact.leaf)
+            .await?;
         if before != after
             || serde_json::to_value(&authority)? != serde_json::to_value(&fresh_authority)?
         {
@@ -357,7 +380,7 @@ pub(super) async fn run(scope_path: &std::path::Path, output: &std::path::Path) 
         let settlement = &before["settlement"];
         let ledger = &before["usage_ledger"];
         let financial_verified = financial_authority(&before, scope.key_id);
-        items.push(serde_json::json!({"request_id":exact.request_id,"created_at":exact.created_at,"revision":exact.revision,"projection_version":exact.projection_version,"leaf":exact.leaf,"coverage":coverage,"source_complete":complete,"source_business_terminal":before["request_completed_at"].is_number()&&before["request_status_code"].is_number(),"source_snapshot_present":before["snapshot"].is_string(),"source_snapshot_sha256":before["snapshot"].as_str().map(|v|sha(v.as_bytes())),"source_metadata_sha256":sha(&serde_json::to_vec(&before)?),"sql_request_locator":sql_request,"sql_response_locator":sql_response,"request":request,"response":response,"manifest_content":manifest_content,"manifest_semantic_sha256":sha(&serde_json::to_vec(&manifest)?),"statistics_projection_sha256":if before["statistics"].is_object(){Some(sha(&serde_json::to_vec(&before["statistics"])?))}else{None},"financial_authority":if financial_verified{"settled_reservation_and_single_usage_ledger"}else{"FINANCIAL_AUTHORITY_UNVERIFIED"},"token_authority":"REQUEST_RECORD_METADATA_NOT_FINANCIAL_RECEIPT","financial_provenance_sha256":if financial_verified{Some(sha(&serde_json::to_vec(&(settlement,ledger,&before["request_usage"]))?))}else{None},"target_existing_identity_classification":classification,"clickhouse_verification":"NOT_IN_SCOPE"}));
+        items.push(serde_json::json!({"request_id":exact.request_id,"created_at":exact.created_at,"revision":exact.revision,"projection_version":exact.projection_version,"leaf":exact.leaf,"coverage":coverage,"source_complete":complete,"selection_current":"UNPROVEN_PINNED_REVISION_ONLY","source_business_terminal":before["request_completed_at"].is_number()&&before["request_status_code"].is_number(),"source_snapshot_present":before["snapshot"].is_string(),"source_snapshot_sha256":before["snapshot"].as_str().map(|v|sha(v.as_bytes())),"source_metadata_sha256":sha(&serde_json::to_vec(&before)?),"sql_request_locator":sql_request,"sql_response_locator":sql_response,"request":request,"response":response,"manifest_content":manifest_content,"manifest_semantic_sha256":sha(&serde_json::to_vec(&manifest)?),"statistics_projection_sha256":if before["statistics"].is_object(){Some(sha(&serde_json::to_vec(&before["statistics"])?))}else{None},"financial_authority":if financial_verified{"settled_reservation_and_single_usage_ledger"}else{"FINANCIAL_AUTHORITY_UNVERIFIED"},"token_authority":"REQUEST_RECORD_METADATA_NOT_FINANCIAL_RECEIPT","financial_provenance_sha256":if financial_verified{Some(sha(&serde_json::to_vec(&(settlement,ledger,&before["request_usage"]))?))}else{None},"target_existing_identity_classification":classification,"clickhouse_verification":"NOT_IN_SCOPE"}));
     }
     let plan = serde_json::json!({"format_version":1,"kind":"exact_import_readonly_plan","scope_sha256":sha(&bytes),"source":source_catalog,"target":target_catalog,"tenant_id":scope.tenant_id,"key_id":scope.key_id,"principal_id":scope.principal_id,"ordered_items":items,"apply_supported":false,"blocking":["CANONICAL_EXPECTED_AUTHORITY_IMPORTER_MISSING","TARGET_OBJECT_AUTHORITY_INDEPENDENT_VERIFICATION_REQUIRED"],"financial_replay":false,"clickhouse_verification":"NOT_IN_SCOPE"});
     let mut file = tempfile::NamedTempFile::new_in(
@@ -378,7 +401,7 @@ pub(super) async fn run(scope_path: &std::path::Path, output: &std::path::Path) 
 mod tests {
     use super::*;
     fn scope() -> Scope {
-        serde_json::from_value(serde_json::json!({"format_version":1,"source":{"system_identifier":"123","database":"source","schema_version":166,"object_identity_sha256":"a".repeat(64)},"target":{"system_identifier":"123","database":"target","schema_version":166,"object_identity_sha256":"b".repeat(64)},"tenant_id":Uuid::now_v7(),"key_id":Uuid::now_v7(),"principal_id":Uuid::now_v7(),"allowed_source_locators":[],"requests":[{"request_id":Uuid::now_v7(),"created_at":1,"revision":1,"projection_version":2,"leaf":"c".repeat(64)}]})).unwrap()
+        serde_json::from_value(serde_json::json!({"format_version":1,"source":{"system_identifier":"123","database":"source","schema_version":166,"object_identity_sha256":"a".repeat(64)},"target":{"system_identifier":"123","database":"target","schema_version":166,"object_identity_sha256":"b".repeat(64)},"tenant_id":Uuid::now_v7(),"key_id":Uuid::now_v7(),"principal_id":Uuid::now_v7(),"allowed_source_locators":["synthetic-manifest"],"requests":[{"request_id":Uuid::now_v7(),"created_at":1,"revision":1,"projection_version":2,"leaf":"c".repeat(64),"manifest":{"object_locator":"synthetic-manifest","blake3_digest":"d".repeat(64),"size_bytes":100}}]})).unwrap()
     }
     #[test]
     fn exact_import_scope_preserves_order_and_rejects_duplicate_or_same_catalog() {
@@ -388,7 +411,7 @@ mod tests {
         assert!(validate_scope(&value).is_err());
         value.target.database = "target".into();
         let duplicate = serde_json::to_value(&value.requests[0].request_id).unwrap();
-        let mut raw=serde_json::to_value(serde_json::json!({"request_id":duplicate,"created_at":1,"revision":1,"projection_version":2,"leaf":"c".repeat(64)})).unwrap();
+        let mut raw=serde_json::to_value(serde_json::json!({"request_id":duplicate,"created_at":1,"revision":1,"projection_version":2,"leaf":"c".repeat(64),"manifest":{"object_locator":"synthetic-manifest","blake3_digest":"d".repeat(64),"size_bytes":100}})).unwrap();
         value
             .requests
             .push(serde_json::from_value(raw.take()).unwrap());
