@@ -100,7 +100,7 @@ async fn original(
     let mut opened = archive
         .open_stream(&reference.object_locator, None)
         .await
-        .map_err(|_| "SOURCE_ORIGINAL_MISSING_OR_RETIRED")?;
+        .map_err(|error| at_stage("exact_import_original_read", error))?;
     let mut sha256 = Sha256::new();
     let mut blake = blake3::Hasher::new();
     let mut bytes = 0_u64;
