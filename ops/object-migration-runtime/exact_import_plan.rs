@@ -96,9 +96,7 @@ async fn mapping(pool: &PgPool, scope: &Scope) -> Result<()> {
     tx.commit().await?;
     Ok(())
 }
-pub(super) async fn run(scope_path: &std::path::Path, output: &std::path::Path) -> Result<()> {
-    let bytes = std::fs::read(scope_path)?;
-    let scope: Scope = serde_json::from_slice(&bytes)?;
+fn validate_scope(scope: &Scope) -> Result<()> {
     let mut unique = std::collections::BTreeSet::new();
     if scope.format_version != 1
         || scope.requests.is_empty()
@@ -116,6 +114,29 @@ pub(super) async fn run(scope_path: &std::path::Path, output: &std::path::Path) 
     {
         return Err("exact import requires independent catalogs".into());
     }
+    for catalog in [&scope.source, &scope.target] {
+        if catalog.system_identifier.is_empty()
+            || !catalog
+                .system_identifier
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+            || catalog.database.is_empty()
+            || catalog.schema_version <= 0
+            || catalog.object_identity_sha256.len() != 64
+            || !catalog
+                .object_identity_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("exact import catalog pin missing".into());
+        }
+    }
+    Ok(())
+}
+pub(super) async fn run(scope_path: &std::path::Path, output: &std::path::Path) -> Result<()> {
+    let bytes = std::fs::read(scope_path)?;
+    let scope: Scope = serde_json::from_slice(&bytes)?;
+    validate_scope(&scope)?;
     let config = Config::from_env()?;
     let identity = sha(&serde_json::to_vec(&(
         &config.archive_backend,
@@ -206,4 +227,26 @@ pub(super) async fn run(scope_path: &std::path::Path, output: &std::path::Path) 
     source.close().await;
     target.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn scope() -> Scope {
+        serde_json::from_value(serde_json::json!({"format_version":1,"source":{"system_identifier":"123","database":"source","schema_version":166,"object_identity_sha256":"a".repeat(64)},"target":{"system_identifier":"123","database":"target","schema_version":166,"object_identity_sha256":"b".repeat(64)},"tenant_id":Uuid::now_v7(),"key_id":Uuid::now_v7(),"principal_id":Uuid::now_v7(),"requests":[{"request_id":Uuid::now_v7(),"created_at":1,"revision":1,"projection_version":2,"leaf":"c".repeat(64)}]})).unwrap()
+    }
+    #[test]
+    fn exact_import_scope_preserves_order_and_rejects_duplicate_or_same_catalog() {
+        let mut value = scope();
+        validate_scope(&value).unwrap();
+        value.target.database = value.source.database.clone();
+        assert!(validate_scope(&value).is_err());
+        value.target.database = "target".into();
+        let duplicate = serde_json::to_value(&value.requests[0].request_id).unwrap();
+        let mut raw=serde_json::to_value(serde_json::json!({"request_id":duplicate,"created_at":1,"revision":1,"projection_version":2,"leaf":"c".repeat(64)})).unwrap();
+        value
+            .requests
+            .push(serde_json::from_value(raw.take()).unwrap());
+        assert!(validate_scope(&value).is_err());
+    }
 }
