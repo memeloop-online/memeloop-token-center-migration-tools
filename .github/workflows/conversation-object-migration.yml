@@ -73,6 +73,7 @@ jobs:
           cp ops/object-migration-runtime/inventory.rs .object-runtime/src/bin/conversation-object-modules/
           cp ops/object-migration-runtime/exact_recovery.rs .object-runtime/src/bin/conversation-object-modules/
           cp ops/object-migration-runtime/exact_import_plan.rs .object-runtime/src/bin/conversation-object-modules/
+          cp ops/object-migration-runtime/exact_import_prepare.rs .object-runtime/src/bin/conversation-object-modules/
           cp ops/object-migration-runtime/exact_recovery_legacy_contract.rs .object-runtime/src/bin/conversation-object-tests/
           cp ops/object-migration-runtime/conversation_object_migration_tests.rs .object-runtime/src/bin/conversation-object-tests/
           sed -i 's|path = "conversation_object_migration_tests.rs"|path = "conversation-object-tests/conversation_object_migration_tests.rs"|' .object-runtime/src/bin/migrate-conversation-objects.rs

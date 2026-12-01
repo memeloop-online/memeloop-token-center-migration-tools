@@ -184,6 +184,7 @@ enum Phase {
     CopyRawRequestTarget,
     RecoverExactConversation,
     PlanExactImport,
+    PrepareExactImportObjects,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -234,6 +235,10 @@ struct Args {
     /// Read-only independently scoped cross-catalog import intent; never applies data.
     #[arg(long)]
     exact_import_scope: Option<PathBuf>,
+    #[arg(long)]
+    exact_import_reviewed_plan: Option<PathBuf>,
+    #[arg(long)]
+    exact_import_object_authorization: Option<PathBuf>,
     /// Inspect one exact recovery without claiming or running its writer.
     #[arg(long)]
     exact_recovery_inspect: bool,
@@ -1039,6 +1044,10 @@ impl Runner {
 }
 
 async fn run(args: Args) -> Result<()> {
+    if args.phase == Phase::PrepareExactImportObjects {
+        return exact_import_plan::prepare_objects(args.exact_import_scope.as_deref().ok_or("exact import scope required")?, args.exact_import_reviewed_plan.as_deref().ok_or("reviewed plan required")?, args.exact_import_object_authorization.as_deref().ok_or("object authorization required")?, &args.checkpoint).await;
+    }
+    if args.exact_import_reviewed_plan.is_some() || args.exact_import_object_authorization.is_some() { return Err("object preparation inputs require prepare-exact-import-objects".into()); }
     if args.phase == Phase::PlanExactImport {
         return exact_import_plan::run(args.exact_import_scope.as_deref().ok_or("exact import scope required")?, &args.checkpoint).await;
     }
@@ -1386,7 +1395,8 @@ async fn run(args: Args) -> Result<()> {
         | Phase::RawRequestReference
         | Phase::CopyRawRequestTarget
         | Phase::RecoverExactConversation
-        | Phase::PlanExactImport => {
+        | Phase::PlanExactImport
+        | Phase::PrepareExactImportObjects => {
             unreachable!()
         }
     };
