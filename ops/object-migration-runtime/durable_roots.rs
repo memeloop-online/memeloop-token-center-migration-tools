@@ -494,9 +494,11 @@ mod tests {
 
     #[tokio::test]
     async fn unindexed_roots_copy_exact_graph_attempts_media_and_large_compressed_originals() {
-        let source = ArchiveStore::from_config(&Config::for_test("sqlite::memory:".into()))
-            .await
-            .unwrap();
+        let legacy_directory = tempfile::tempdir().unwrap();
+        let mut legacy_config = Config::for_test("sqlite::memory:".into());
+        legacy_config.archive_backend = memeloop_token_center::config::ArchiveBackend::Filesystem;
+        legacy_config.archive_path = Some(legacy_directory.path().to_string_lossy().into_owned());
+        let source = ArchiveStore::from_config(&legacy_config).await.unwrap();
         let mut config = Config::for_test("sqlite::memory:".into());
         if let Ok(endpoint) = std::env::var("MTC_RUSTFS_TEST_ENDPOINT") {
             config.archive_backend = memeloop_token_center::config::ArchiveBackend::S3;
@@ -534,14 +536,54 @@ mod tests {
             branch_id: Some("unindexed-branch".into()),
             ..Default::default()
         };
+        // Seed retained v1 wire artifacts: the removed product v1 writer must not
+        // be restored merely to test migration readers of historical objects.
+        let request_raw = source
+            .put_tenant_content(tenant, request_bytes.clone())
+            .await
+            .unwrap();
+        let response_raw = source
+            .put_tenant_content(tenant, response.clone())
+            .await
+            .unwrap();
+        source
+            .publish_raw_capture(tenant, request, "request", &request_raw)
+            .await
+            .unwrap();
+        source
+            .publish_raw_capture(tenant, request, "response", &response_raw)
+            .await
+            .unwrap();
+        let media = source
+            .put_tenant_content(tenant, Bytes::from_static(&[1, 2, 3, 4]))
+            .await
+            .unwrap();
+        let mut prefix = serde_json::Value::Null;
+        let documents = [
+            serde_json::json!({"role":"user","content":"工具😀".repeat(50000)}),
+            serde_json::json!({"role":"user","content":{"media_ref":"image-1"}}),
+            document["messages"][1].clone(),
+            document["messages"][2].clone(),
+            serde_json::json!({"role":"assistant","content":"exact final answer"}),
+        ];
+        for (ordinal, message) in documents.into_iter().enumerate() {
+            let event = serde_json::json!({"event_id":format!("event-{ordinal}"),"branch_id":"unindexed-branch","parent_event_id":ordinal.checked_sub(1).map(|i|format!("event-{i}")),"gaps":[],"kind":"messages","document":message,"media":if ordinal==1 {serde_json::json!([{"json_pointer":"/content","media_type":"image/png","object":media}])}else{serde_json::json!([])}});
+            let event_ref = source
+                .put_tenant_content(tenant, Bytes::from(serde_json::to_vec(&event).unwrap()))
+                .await
+                .unwrap();
+            let node = serde_json::json!({"format_version":1,"parent":prefix,"event":event_ref});
+            let node_ref = source
+                .put_tenant_content(tenant, Bytes::from(serde_json::to_vec(&node).unwrap()))
+                .await
+                .unwrap();
+            prefix = serde_json::json!({"object":node_ref,"event_count":ordinal+1});
+        }
+        let manifest_json = serde_json::json!({"format_version":1,"tenant_id":tenant,"session_id":hints.session_id,"branch_id":"unindexed-branch","parent_branch_id":null,"parent_event_id":null,"head":prefix,"raw_captures":[{"request_id":request.to_string(),"side":"request","format":"json","object":request_raw},{"request_id":request.to_string(),"side":"response","format":"json","object":response_raw}],"gaps":[]});
         let manifest = source
-            .capture_conversation_documents(
+            .put_tenant_content(
                 tenant,
-                request,
-                &hints,
-                request_bytes.clone(),
-                Some(response.clone()),
-                true,
+                Bytes::from(serde_json::to_vec(&manifest_json).unwrap()),
             )
             .await
             .unwrap();
@@ -549,12 +591,14 @@ mod tests {
             manifest.size_bytes > 1024 * 1024,
             "manifest metadata has no aggregate 1 MiB ceiling"
         );
-        source
-            .publish_request_conversation(tenant, request, &manifest)
-            .await
-            .unwrap();
+        let root = legacy_directory.path().join(format!(
+            "tenants/{tenant}/conversations/v1/requests/{request}.json"
+        ));
+        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+        std::fs::write(root, serde_json::to_vec(&manifest).unwrap()).unwrap();
         let attempt = RawResponseAttempt {
             outbound_attempt: 1,
+            subattempt: 0,
             upstream_account_id: Uuid::now_v7(),
             model_route_id: Uuid::now_v7(),
             status_code: 429,
