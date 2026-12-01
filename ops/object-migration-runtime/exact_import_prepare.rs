@@ -289,16 +289,12 @@ pub(super) async fn prepare_verified(
     let (_, manifest) = source_archive
         .semantic_archive_authority_at_publication(&expected, &exact.leaf)
         .await?;
-    let request = manifest
+    let raw = manifest
         .raw_sources
-        .request
         .as_ref()
-        .ok_or("request source missing")?;
-    let response = manifest
-        .raw_sources
-        .response
-        .as_ref()
-        .ok_or("response source missing")?;
+        .ok_or("source original provenance missing")?;
+    let request = &raw.request;
+    let response = raw.response.as_ref().ok_or("response source missing")?;
     authorize_reference(scope, request)?;
     authorize_reference(scope, response)?;
     let nonce = format!(
@@ -599,6 +595,7 @@ pub(super) async fn verify_synthetic_contract(
     source_config: &Config,
     target_config: &Config,
 ) {
+    use object_store::ObjectStoreExt;
     fn authority(config: &Config) -> StoreAuthority {
         StoreAuthority {
             normalized_endpoint: normalized_endpoint(config.s3_endpoint.as_deref().unwrap())
