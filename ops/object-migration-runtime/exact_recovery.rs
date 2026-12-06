@@ -22,6 +22,16 @@ struct Plan {
 }
 
 async fn verify_source(archive: &ArchiveStore, expected: &Source) -> Result<()> {
+    verify_source_at(archive, expected, &expected.locator, false).await
+}
+
+async fn verify_source_at(
+    archive: &ArchiveStore,
+    expected: &Source,
+    locator: &str,
+    allow_missing_original: bool,
+) -> Result<()> {
+    use memeloop_token_center::error::AppError;
     if expected.decoded_sha256.len() != 64
         || !expected
             .decoded_sha256
@@ -30,7 +40,13 @@ async fn verify_source(archive: &ArchiveStore, expected: &Source) -> Result<()> 
     {
         return Err("invalid exact recovery source digest".into());
     }
-    let mut download = archive.open_stream(&expected.locator, None).await?;
+    let mut download = match archive.open_stream(locator, None).await {
+        Err(AppError::Storage {
+            code: "object_storage_failed",
+            facts,
+        }) if allow_missing_original && facts.kind == Some("not_found") => return Ok(()),
+        result => result?,
+    };
     let mut hash = Sha256::new();
     let mut bytes = 0_u64;
     while let Some(chunk) = download.stream.next().await {
@@ -44,6 +60,84 @@ async fn verify_source(archive: &ArchiveStore, expected: &Source) -> Result<()> 
         || format!("{:x}", hash.finalize()) != expected.decoded_sha256.to_ascii_lowercase()
     {
         return Err("exact recovery source bytes changed".into());
+    }
+    Ok(())
+}
+
+// Only reviewed recovery permits a missing original locator. The fallback
+// comes from the identity-scoped SQL row, never from the handover itself.
+async fn verify_reviewed_sources(
+    archive: &ArchiveStore,
+    plan: &Plan,
+    request_locator: &str,
+    response_locator: &str,
+) -> Result<serde_json::Value> {
+    let mut selected = serde_json::Map::new();
+    for (side, expected, fallback) in [
+        ("request", &plan.request, request_locator),
+        ("response", &plan.response, response_locator),
+    ] {
+        let root = archive
+            .raw_capture_reference(plan.tenant_id, plan.request_id, side)
+            .await?;
+        if expected.locator != fallback {
+            verify_source_at(archive, expected, &expected.locator, true).await?;
+        }
+        // If SQL still binds the original path, a typed root can supply the
+        // same side when that path is missing. A distinct SQL path must verify.
+        verify_source_at(
+            archive,
+            expected,
+            fallback,
+            root.is_some() && expected.locator == fallback,
+        )
+        .await?;
+        let evidence = if let Some(root) = root {
+            verify_source_at(archive, expected, &root.object_locator, false).await?;
+            serde_json::json!({
+                "selection":"raw_root", "reference":root,
+                "reference_blake3":blake3::hash(&serde_json::to_vec(&root)?).to_hex().to_string(),
+                "fallback_locator":fallback
+            })
+        } else {
+            serde_json::json!({
+                "selection":"request_record", "object_locator":fallback,
+                "decoded_bytes":expected.decoded_bytes, "decoded_sha256":expected.decoded_sha256
+            })
+        };
+        selected.insert(side.into(), evidence);
+    }
+    Ok(serde_json::Value::Object(selected))
+}
+
+async fn reverify_reviewed_sources(
+    archive: &ArchiveStore,
+    plan: &Plan,
+    review: &serde_json::Value,
+    request_locator: &str,
+    response_locator: &str,
+    published: bool,
+) -> Result<()> {
+    if review["request"]["locator"].as_str() != Some(request_locator)
+        || review["response"]["locator"].as_str() != Some(response_locator)
+    {
+        return Err("reviewed source locator changed".into());
+    }
+    let selected =
+        verify_reviewed_sources(archive, plan, request_locator, response_locator).await?;
+    for side in ["request", "response"] {
+        let reviewed_source = &review["selected_sources"][side];
+        let verified_source = &selected[side];
+        // Publication may settle a new typed root from the reviewed SQL
+        // source. Its decoded bytes have just been independently verified.
+        if verified_source != reviewed_source
+            && !(published
+                && reviewed_source["selection"] == "request_record"
+                && verified_source["selection"] == "raw_root"
+                && verified_source["fallback_locator"] == reviewed_source["object_locator"])
+        {
+            return Err("reviewed selected sources changed".into());
+        }
     }
     Ok(())
 }
@@ -79,12 +173,14 @@ async fn run_with_review(
     let state = memeloop_token_center::AppState::initialize_for_maintenance(config)
         .await
         .map_err(|e| at_stage("exact_initialize", e))?;
-    verify_source(&state.archive, &plan.request)
-        .await
-        .map_err(|e| at_stage("exact_request_source", e))?;
-    verify_source(&state.archive, &plan.response)
-        .await
-        .map_err(|e| at_stage("exact_response_source", e))?;
+    if reviewed.is_none() {
+        verify_source(&state.archive, &plan.request)
+            .await
+            .map_err(|e| at_stage("exact_request_source", e))?;
+        verify_source(&state.archive, &plan.response)
+            .await
+            .map_err(|e| at_stage("exact_response_source", e))?;
+    }
     let identity = blake3::hash(&bytes).to_hex().to_string();
     let mut receipt: serde_json::Value = if reviewed.is_none() && receipt_path.exists() {
         let previous: serde_json::Value =
@@ -102,42 +198,17 @@ async fn run_with_review(
             "complete":false, "api_readback_verified":false
         })
     };
-    if let Some(review) = reviewed {
-        receipt["intent_id"] = Uuid::now_v7().to_string().into();
-        receipt["reviewed_handover"] = review.clone();
-        // Reserve this output before any completed/claim branch. No existing
-        // receipt can lend its intent or completion status to this invocation.
-        save_inspection_noclobber(receipt_path, &receipt)?;
-    }
     // The ordinary writer prefers durable raw roots. Verify those actual
     // selected sources against exactly the same decoded-byte contract.
-    for (side, expected) in [("request", &plan.request), ("response", &plan.response)] {
-        if let Some(root) = state
-            .archive
-            .raw_capture_reference(plan.tenant_id, plan.request_id, side)
-            .await?
-        {
-            if let Some(review) = reviewed {
-                let selected = &review["selected_sources"][side];
-                if selected["selection"] != "raw_root"
-                    || selected["reference"] != serde_json::to_value(&root)?
-                {
-                    return Err("reviewed selected raw reference changed".into());
-                }
+    if reviewed.is_none() {
+        for (side, expected) in [("request", &plan.request), ("response", &plan.response)] {
+            if let Some(root) = state
+                .archive
+                .raw_capture_reference(plan.tenant_id, plan.request_id, side)
+                .await?
+            {
+                verify_source_at(&state.archive, expected, &root.object_locator, false).await?;
             }
-            verify_source(
-                &state.archive,
-                &Source {
-                    locator: root.object_locator,
-                    decoded_bytes: expected.decoded_bytes,
-                    decoded_sha256: expected.decoded_sha256.clone(),
-                },
-            )
-            .await?;
-        } else if reviewed
-            .is_some_and(|review| review["selected_sources"][side]["selection"] != "request_record")
-        {
-            return Err("reviewed selected raw reference disappeared".into());
         }
     }
     let row = sqlx::query("SELECT o.projected_at, o.semantic_snapshot_json, r.request_object, r.response_object FROM conversation_projection_outbox o JOIN request_record_locators l ON l.id = o.request_id AND l.tenant_id = o.tenant_id AND l.key_id = o.key_id JOIN request_records r ON r.id = l.id AND r.created_at = l.created_at AND r.tenant_id = l.tenant_id AND r.key_id = l.key_id WHERE o.request_id = $1 AND o.tenant_id = $2 AND o.key_id = $3")
@@ -147,29 +218,32 @@ async fn run_with_review(
     let current_response: Option<String> = row.try_get("response_object")?;
     let current_response = current_response.ok_or("exact response source disappeared")?;
     if let Some(review) = reviewed {
-        if review["request"]["locator"].as_str() != Some(current_request.as_str())
-            || review["response"]["locator"].as_str() != Some(current_response.as_str())
-        {
-            return Err("reviewed source locator changed".into());
+        reverify_reviewed_sources(
+            &state.archive,
+            &plan,
+            review,
+            &current_request,
+            &current_response,
+            false,
+        )
+        .await?;
+    } else {
+        // The normal writer may bind an equivalent raw-root locator before preparation.
+        for (locator, expected) in [
+            (&current_request, &plan.request),
+            (&current_response, &plan.response),
+        ] {
+            verify_source_at(&state.archive, expected, locator, false)
+                .await
+                .map_err(|e| at_stage("exact_current_source", e))?;
         }
     }
-    // The normal writer may durably bind an equivalent raw-root CAS locator
-    // before preparation. Resume only after independently hashing that current
-    // selected content against the original immutable plan.
-    for (locator, expected) in [
-        (&current_request, &plan.request),
-        (&current_response, &plan.response),
-    ] {
-        verify_source(
-            &state.archive,
-            &Source {
-                locator: locator.clone(),
-                decoded_bytes: expected.decoded_bytes,
-                decoded_sha256: expected.decoded_sha256.clone(),
-            },
-        )
-        .await
-        .map_err(|e| at_stage("exact_current_source", e))?;
+    if let Some(review) = reviewed {
+        receipt["intent_id"] = Uuid::now_v7().to_string().into();
+        receipt["reviewed_handover"] = review.clone();
+        // Reserve this output before any completed/claim branch. No existing
+        // receipt can lend its intent or completion status to this invocation.
+        save_inspection_noclobber(receipt_path, &receipt)?;
     }
     receipt["current_source_locators"] =
         serde_json::json!({"request":current_request,"response":current_response});
@@ -269,13 +343,25 @@ async fn run_with_review(
             .await
             .map_err(|e| at_stage("exact_canonical_writer", e))?
     };
-    // Re-read all original bytes after publication; no source is deleted here.
-    verify_source(&state.archive, &plan.request)
-        .await
-        .map_err(|e| at_stage("exact_request_source", e))?;
-    verify_source(&state.archive, &plan.response)
-        .await
-        .map_err(|e| at_stage("exact_response_source", e))?;
+    // Re-read the verified sources after publication; no source is deleted here.
+    if let Some(review) = reviewed {
+        reverify_reviewed_sources(
+            &state.archive,
+            &plan,
+            review,
+            &current_request,
+            &current_response,
+            projected,
+        )
+        .await?;
+    } else {
+        verify_source(&state.archive, &plan.request)
+            .await
+            .map_err(|e| at_stage("exact_request_source", e))?;
+        verify_source(&state.archive, &plan.response)
+            .await
+            .map_err(|e| at_stage("exact_response_source", e))?;
+    }
     let row = sqlx::query(
         "SELECT semantic_snapshot_json, (SELECT o.leaf_node_hash FROM conversation_observations o JOIN conversation_clusters c ON c.id = o.cluster_id WHERE o.request_id = $1 AND c.tenant_id = $2 AND o.key_id = $3 LIMIT 1) AS leaf_node_hash FROM conversation_projection_outbox
          WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3",
@@ -544,55 +630,8 @@ async fn inspect_verified(
     let request_locator: String = row.try_get("request_object")?;
     let response_locator: Option<String> = row.try_get("response_object")?;
     let response_locator = response_locator.ok_or("inspected response source is absent")?;
-    for (locator, expected) in [
-        (&request_locator, &plan.request),
-        (&response_locator, &plan.response),
-    ] {
-        verify_source(&archive, expected).await?;
-        verify_source(
-            &archive,
-            &Source {
-                locator: locator.clone(),
-                decoded_bytes: expected.decoded_bytes,
-                decoded_sha256: expected.decoded_sha256.clone(),
-            },
-        )
-        .await?;
-    }
-    // Record the actual immutable selection, separately from the SQL fallback.
-    let mut selected = serde_json::Map::new();
-    for (side, expected, fallback) in [
-        ("request", &plan.request, &request_locator),
-        ("response", &plan.response, &response_locator),
-    ] {
-        let root = archive
-            .raw_capture_reference(plan.tenant_id, plan.request_id, side)
-            .await?;
-        if let Some(root) = root {
-            verify_source(
-                archive,
-                &Source {
-                    locator: root.object_locator.clone(),
-                    decoded_bytes: expected.decoded_bytes,
-                    decoded_sha256: expected.decoded_sha256.clone(),
-                },
-            )
-            .await?;
-            selected.insert(side.into(), serde_json::json!({
-                "selection":"raw_root", "reference":root,
-                "reference_blake3":blake3::hash(&serde_json::to_vec(&root)?).to_hex().to_string(),
-                "fallback_locator":fallback
-            }));
-        } else {
-            selected.insert(
-                side.into(),
-                serde_json::json!({
-                    "selection":"request_record", "object_locator":fallback,
-                    "decoded_bytes":expected.decoded_bytes, "decoded_sha256":expected.decoded_sha256
-                }),
-            );
-        }
-    }
+    let selected =
+        verify_reviewed_sources(archive, plan, &request_locator, &response_locator).await?;
     let snapshot: Option<String> = row.try_get("semantic_snapshot_json")?;
     let owner: Option<String> = row.try_get("lease_owner")?;
     let expiry: Option<i64> = row.try_get("lease_expires_at")?;
@@ -709,6 +748,93 @@ mod inspection_tests {
         assert_eq!(report["expected_owner"], inspected_owner.to_string());
         assert_eq!(report["apply_supported"], false);
         assert_eq!(report["claimed"], false);
+        for side in ["request", "response"] {
+            archive
+                .put(&format!("bound/{side}"), source.clone())
+                .await
+                .unwrap();
+        }
+        // A different locator is valid only when the original is missing or
+        // still verifies, and the exact identity-scoped binding verifies.
+        sqlx::query("UPDATE request_records SET request_object='bound/request',response_object='bound/response'")
+            .execute(&pool).await.unwrap();
+        let relocated_plan = Plan {
+            request: Source {
+                locator: "missing/original-request".into(),
+                ..plan.request.clone()
+            },
+            response: Source {
+                locator: "missing/original-response".into(),
+                ..plan.response.clone()
+            },
+            ..plan
+        };
+        let relocated = inspect_verified(
+            &pool,
+            &archive,
+            &relocated_plan,
+            "same-plan",
+            b"original receipt",
+        )
+        .await
+        .unwrap();
+        assert_eq!(relocated["ready_for_review"], true);
+        reverify_reviewed_sources(
+            &archive,
+            &relocated_plan,
+            &relocated,
+            "bound/request",
+            "bound/response",
+            false,
+        )
+        .await
+        .unwrap();
+        let typed = archive
+            .put_tenant_content(tenant, source.clone())
+            .await
+            .unwrap();
+        archive
+            .publish_raw_capture(tenant, request, "request", &typed)
+            .await
+            .unwrap();
+        assert!(
+            reverify_reviewed_sources(
+                &archive,
+                &relocated_plan,
+                &relocated,
+                "bound/request",
+                "bound/response",
+                false,
+            )
+            .await
+            .is_err()
+        );
+        reverify_reviewed_sources(
+            &archive,
+            &relocated_plan,
+            &relocated,
+            "bound/request",
+            "bound/response",
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut relocated_plan = relocated_plan;
+        relocated_plan.key_id = Uuid::now_v7();
+        assert!(
+            inspect_verified(
+                &pool,
+                &archive,
+                &relocated_plan,
+                "same-plan",
+                b"original receipt"
+            )
+            .await
+            .is_err()
+        );
+        relocated_plan.key_id = key;
+
         let after: String =
             sqlx::query_scalar("SELECT to_jsonb(o)::TEXT FROM conversation_projection_outbox o")
                 .fetch_one(&pool)
@@ -722,20 +848,36 @@ mod inspection_tests {
         .await
         .unwrap();
         assert_eq!(
-            inspect_verified(&pool, &archive, &plan, "same-plan", b"original receipt")
-                .await
-                .unwrap()["ready_for_review"],
+            inspect_verified(
+                &pool,
+                &archive,
+                &relocated_plan,
+                "same-plan",
+                b"original receipt"
+            )
+            .await
+            .unwrap()["ready_for_review"],
             false
         );
-        archive
-            .put("inspect/response", Bytes::from_static(b"changed"))
-            .await
-            .unwrap();
-        assert!(
-            inspect_verified(&pool, &archive, &plan, "same-plan", b"original receipt")
+        for corrupt in ["missing/original-request", "bound/response"] {
+            archive
+                .put(corrupt, Bytes::from(vec![b'x'; source.len()]))
+                .await
+                .unwrap();
+            assert!(
+                inspect_verified(
+                    &pool,
+                    &archive,
+                    &relocated_plan,
+                    "same-plan",
+                    b"original receipt"
+                )
                 .await
                 .is_err()
-        );
+            );
+            // Restore equivalent bytes to isolate each rejection.
+            archive.put(corrupt, source.clone()).await.unwrap();
+        }
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT SUM(amount)::BIGINT FROM financial_once")
                 .fetch_one(&pool)
