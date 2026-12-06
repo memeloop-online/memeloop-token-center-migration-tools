@@ -116,7 +116,7 @@ async fn reverify_reviewed_sources(
     review: &serde_json::Value,
     request_locator: &str,
     response_locator: &str,
-    published: bool,
+    published_bindings: Option<(&str, &str)>,
 ) -> Result<()> {
     if review["request"]["locator"].as_str() != Some(request_locator)
         || review["response"]["locator"].as_str() != Some(response_locator)
@@ -125,18 +125,36 @@ async fn reverify_reviewed_sources(
     }
     let selected =
         verify_reviewed_sources(archive, plan, request_locator, response_locator).await?;
-    for side in ["request", "response"] {
+    for (side, frozen, actual) in [
+        (
+            "request",
+            request_locator,
+            published_bindings.map(|(request, _)| request),
+        ),
+        (
+            "response",
+            response_locator,
+            published_bindings.map(|(_, response)| response),
+        ),
+    ] {
         let reviewed_source = &review["selected_sources"][side];
         let verified_source = &selected[side];
         // Publication may settle a new typed root from the reviewed SQL
         // source. Its decoded bytes have just been independently verified.
         if verified_source != reviewed_source
-            && !(published
+            && !(published_bindings.is_some()
                 && reviewed_source["selection"] == "request_record"
                 && verified_source["selection"] == "raw_root"
                 && verified_source["fallback_locator"] == reviewed_source["object_locator"])
         {
             return Err("reviewed selected sources changed".into());
+        }
+        if let Some(actual) = actual
+            && actual != frozen
+            && !(verified_source["selection"] == "raw_root"
+                && verified_source["reference"]["object_locator"].as_str() == Some(actual))
+        {
+            return Err("published source binding changed outside the reviewed recovery".into());
         }
     }
     Ok(())
@@ -224,7 +242,7 @@ async fn run_with_review(
             review,
             &current_request,
             &current_response,
-            false,
+            None,
         )
         .await?;
     } else {
@@ -344,17 +362,7 @@ async fn run_with_review(
             .map_err(|e| at_stage("exact_canonical_writer", e))?
     };
     // Re-read the verified sources after publication; no source is deleted here.
-    if let Some(review) = reviewed {
-        reverify_reviewed_sources(
-            &state.archive,
-            &plan,
-            review,
-            &current_request,
-            &current_response,
-            projected,
-        )
-        .await?;
-    } else {
+    if reviewed.is_none() {
         verify_source(&state.archive, &plan.request)
             .await
             .map_err(|e| at_stage("exact_request_source", e))?;
@@ -363,14 +371,47 @@ async fn run_with_review(
             .map_err(|e| at_stage("exact_response_source", e))?;
     }
     let row = sqlx::query(
-        "SELECT semantic_snapshot_json, (SELECT o.leaf_node_hash FROM conversation_observations o JOIN conversation_clusters c ON c.id = o.cluster_id WHERE o.request_id = $1 AND c.tenant_id = $2 AND o.key_id = $3 LIMIT 1) AS leaf_node_hash FROM conversation_projection_outbox
-         WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3",
+        "SELECT p.semantic_snapshot_json, l.created_at, r.request_object, r.response_object,
+            (SELECT o.leaf_node_hash FROM conversation_observations o JOIN conversation_clusters c ON c.id = o.cluster_id WHERE o.request_id = $1 AND c.tenant_id = $2 AND o.key_id = $3 LIMIT 1) AS leaf_node_hash
+         FROM conversation_projection_outbox p
+         LEFT JOIN request_record_locators l ON l.id = p.request_id AND l.tenant_id = p.tenant_id AND l.key_id = p.key_id
+         LEFT JOIN request_records r ON r.id = l.id AND r.created_at = l.created_at AND r.tenant_id = l.tenant_id AND r.key_id = l.key_id
+         WHERE p.request_id = $1 AND p.tenant_id = $2 AND p.key_id = $3",
     )
     .bind(plan.request_id.to_string())
     .bind(plan.tenant_id.to_string())
     .bind(plan.key_id.to_string())
     .fetch_optional(&pool)
     .await?;
+    if let Some(review) = reviewed {
+        let row = row.as_ref().ok_or("reviewed publication row disappeared")?;
+        let created_at: Option<i64> = row.try_get("created_at")?;
+        if created_at.is_none() || created_at != review["created_at"].as_i64() {
+            return Err("reviewed publication identity changed".into());
+        }
+        let bound_request: Option<String> = row.try_get("request_object")?;
+        let bound_response: Option<String> = row.try_get("response_object")?;
+        let actual = (
+            bound_request
+                .as_deref()
+                .ok_or("published request source disappeared")?,
+            bound_response
+                .as_deref()
+                .ok_or("published response source disappeared")?,
+        );
+        if !projected && actual != (current_request.as_str(), current_response.as_str()) {
+            return Err("unacknowledged publication source binding changed".into());
+        }
+        reverify_reviewed_sources(
+            &state.archive,
+            &plan,
+            review,
+            &current_request,
+            &current_response,
+            projected.then_some(actual),
+        )
+        .await?;
+    }
     let observation_leaf: Option<String> = row
         .as_ref()
         .map(|r| r.try_get("leaf_node_hash"))
@@ -785,7 +826,7 @@ mod inspection_tests {
             &relocated,
             "bound/request",
             "bound/response",
-            false,
+            None,
         )
         .await
         .unwrap();
@@ -804,7 +845,7 @@ mod inspection_tests {
                 &relocated,
                 "bound/request",
                 "bound/response",
-                false,
+                None,
             )
             .await
             .is_err()
@@ -815,10 +856,23 @@ mod inspection_tests {
             &relocated,
             "bound/request",
             "bound/response",
-            true,
+            Some((&typed.object_locator, "bound/response")),
         )
         .await
         .unwrap();
+
+        assert!(
+            reverify_reviewed_sources(
+                &archive,
+                &relocated_plan,
+                &relocated,
+                "bound/request",
+                "bound/response",
+                Some(("another/request", "bound/response")),
+            )
+            .await
+            .is_err()
+        );
 
         let mut relocated_plan = relocated_plan;
         relocated_plan.key_id = Uuid::now_v7();
